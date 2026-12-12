@@ -97,6 +97,10 @@ This CLI then runs the same commands that you would run but auto calculates the 
 
 Thus with multiple versions of Unreal Engine installed, you can run commands on any project without having to specify the engine version or path.
 
+**Engine resolution for daemon builds.** A rebuild picks its engine in this order: the engine of an editor the daemon is already tracking for that project, then the request's `engine_path`, then the `.uproject`'s `EngineAssociation` looked up in the launcher manifests. Two consequences:
+- After a project moves to a new engine version, close (or `ue5 server kill`) its tracked editor first, or rebuilds and relaunches keep using the old engine.
+- The `.uproject` lookup needs a launcher manifest for that version. An engine installed without one (copied, installed by another tool, or whose manifest is missing) resolves to nothing, so pass `engine_path` explicitly on every rebuild.
+
 ## Server Mode
 
 The CLI includes a Server Mode that runs a background daemon to manage Unreal Editor instances. Features include:
