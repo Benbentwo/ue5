@@ -22,10 +22,47 @@ func GetEnginePath(version string) string {
 		return ""
 	}
 	if manifest == nil {
+		if dir := findDefaultEngineInstall(version); dir != "" {
+			log.Debug("No launcher manifest; using default install location", "version", version, "path", dir)
+			return dir
+		}
 		log.Error("No manifest found for engine version", "version", version)
 		return ""
 	}
 	return manifest.InstallLocation
+}
+
+// DefaultEngineRoots lists the folders the Epic Games Launcher installs
+// engines into by default, per OS. Engines live under <root>/UE_<version>.
+func DefaultEngineRoots() []string {
+	switch runtime.GOOS {
+	case "darwin":
+		return []string{"/Users/Shared/Epic Games"}
+	case "windows":
+		return []string{`C:\Program Files\Epic Games`, `D:\Epic Games`, `D:\`}
+	default:
+		return nil
+	}
+}
+
+// findDefaultEngineInstall returns <root>/UE_<version> for the first default
+// root that holds an engine (Engine/Build/Build.version present), or "".
+// Used when the launcher manifest for that version is missing or unreadable.
+func findDefaultEngineInstall(version string) string {
+	return findEngineInRoots(version, DefaultEngineRoots())
+}
+
+func findEngineInRoots(version string, roots []string) string {
+	if version == "" {
+		return ""
+	}
+	for _, root := range roots {
+		dir := filepath.Join(root, "UE_"+version)
+		if _, err := os.Stat(filepath.Join(dir, "Engine", "Build", "Build.version")); err == nil {
+			return dir
+		}
+	}
+	return ""
 }
 
 func GetOSManifestsPath() string {
@@ -86,7 +123,7 @@ func FindManifestForEngineVersion(version string) (*Manifest, error) {
 			log.Debug("Skipping file due to error reading manifest", "path", path, "error", err)
 			return nil
 		}
-		if manifest != nil && manifest.DisplayName == "Unreal Engine" {
+		if manifest != nil && isEngineManifest(manifest) {
 			foundVersion := strings.TrimPrefix(manifest.AppName, "UE_")
 			log.Debug("Found manifest for engine version", "path", path, "foundVersion", foundVersion)
 			if foundVersion == version {
@@ -105,6 +142,16 @@ func FindManifestForEngineVersion(version string) (*Manifest, error) {
 	}
 
 	return CorrectManifest, nil
+}
+
+// isEngineManifest reports whether a launcher manifest is an engine install.
+// Newer launchers may not use the exact "Unreal Engine" display name, so an
+// AppName of the form UE_<version> also counts.
+func isEngineManifest(m *Manifest) bool {
+	if m.DisplayName == "Unreal Engine" || strings.HasPrefix(m.DisplayName, "Unreal Engine ") {
+		return true
+	}
+	return strings.HasPrefix(m.AppName, "UE_")
 }
 
 func NewManifestE(path string) (*Manifest, error) {
