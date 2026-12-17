@@ -105,13 +105,21 @@ func expandPath(path string) (string, error) {
 
 func FindManifestForEngineVersion(version string) (*Manifest, error) {
 	log.Debug("Finding manifest for engine version", "version", version)
-	manifestsPath := GetOSManifestsPathSafe()
+	return findManifestInDir(version, GetOSManifestsPathSafe())
+}
+
+func findManifestInDir(version, manifestsPath string) (*Manifest, error) {
 
 	var CorrectManifest *Manifest
 	log.Debug("Walking through manifests directory", "path", manifestsPath)
 	err := filepath.WalkDir(manifestsPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err // skip files with read errors
+			// Machines without the Launcher have no manifest directory. Let
+			// GetEnginePath try the default engine roots just as for an empty one.
+			if path == manifestsPath && os.IsNotExist(err) {
+				return nil
+			}
+			return err
 		}
 
 		if d.IsDir() {

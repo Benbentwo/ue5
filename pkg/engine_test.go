@@ -43,3 +43,24 @@ func TestIsEngineManifest(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestDirectoryWithoutLauncher(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Manifests")
+	for _, state := range []string{"missing", "empty"} {
+		if state == "empty" {
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := findManifestInDir("5.9", dir); got != nil || err != nil {
+			t.Fatalf("%s directory should allow engine fallback: got %v, %v", state, got, err)
+		}
+	}
+	data := []byte(`{"AppName":"UE_5.9","InstallLocation":"custom"}`)
+	if err := os.WriteFile(filepath.Join(dir, "engine.item"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := findManifestInDir("5.9", dir); err != nil || got == nil || got.InstallLocation != "custom" {
+		t.Fatalf("custom manifest should win: got %v, %v", got, err)
+	}
+}
