@@ -24,7 +24,7 @@ func withToolPath(path string, exists func(string) bool) string {
 		parts = append(parts, path)
 	}
 	for _, d := range toolDirs {
-		if !have[d] && exists(d) {
+		if !have[filepath.Clean(d)] && exists(d) {
 			parts = append(parts, d)
 		}
 	}

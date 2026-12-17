@@ -3,6 +3,7 @@ package ci
 import (
 	"bytes"
 	"context"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +22,16 @@ func gitT(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// origin makes a local repo with two commits and returns its URL and SHAs.
+// Git LFS needs a file URL with a slash before the Windows drive letter.
+func fileURL(dir string) string {
+	path := filepath.ToSlash(dir)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
+// origin makes a local repo with two commits and returns its directory and SHAs.
 func origin(t *testing.T, name string) (string, string, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), name)
@@ -34,18 +44,18 @@ func origin(t *testing.T, name string) (string, string, string) {
 	gitT(t, dir, "tag", "v0.1.0")
 	_ = os.WriteFile(filepath.Join(dir, "f.txt"), []byte("two"), 0o644)
 	gitT(t, dir, "commit", "-qam", "two")
-	return "file://" + dir, first, gitT(t, dir, "rev-parse", "HEAD")
+	return dir, first, gitT(t, dir, "rev-parse", "HEAD")
 }
 
 func TestWorkspaceSyncChecksOutPinnedCommits(t *testing.T) {
 	if exec.Command("git", "lfs", "version").Run() != nil {
 		t.Skip("git-lfs not installed")
 	}
-	gameURL, gameOld, gameNew := origin(t, "Game")
-	plugURL, plugOld, _ := origin(t, "SharedPlugins")
+	gameDir, gameOld, gameNew := origin(t, "Game")
+	plugDir, plugOld, _ := origin(t, "SharedPlugins")
 	w := Workspace{Root: t.TempDir()}
-	j := &Job{Request: Request{Game: "Game", Repo: gameURL, SHA: gameNew,
-		Plugins: map[string]Pinned{"SharedPlugins": {Repo: plugURL, SHA: plugOld}}}}
+	j := &Job{Request: Request{Game: "Game", Repo: fileURL(gameDir), SHA: gameNew,
+		Plugins: map[string]Pinned{"SharedPlugins": {Repo: fileURL(plugDir), SHA: plugOld}}}}
 	var log bytes.Buffer
 	if err := w.Sync(context.Background(), j, &log); err != nil {
 		t.Fatalf("%v\n%s", err, log.String())
@@ -78,7 +88,7 @@ func TestWorkspaceSyncFillsLFSFiles(t *testing.T) {
 	if exec.Command("git", "lfs", "version").Run() != nil {
 		t.Skip("git-lfs not installed")
 	}
-	dir := filepath.Join(t.TempDir(), "LfsGame")
+	dir := filepath.Join(t.TempDir(), "LFS origin")
 	_ = os.MkdirAll(dir, 0o755)
 	gitT(t, dir, "init", "-q")
 	gitT(t, dir, "lfs", "install", "--local")
@@ -92,7 +102,7 @@ func TestWorkspaceSyncFillsLFSFiles(t *testing.T) {
 	sha := gitT(t, dir, "rev-parse", "HEAD")
 
 	w := Workspace{Root: t.TempDir()}
-	j := &Job{Request: Request{Game: "LfsGame", Repo: "file://" + dir, SHA: sha}}
+	j := &Job{Request: Request{Game: "LfsGame", Repo: fileURL(dir), SHA: sha}}
 	var log bytes.Buffer
 	if err := w.Sync(context.Background(), j, &log); err != nil {
 		if strings.Contains(log.String(), "file://") && strings.Contains(strings.ToLower(log.String()), "not supported") {
@@ -132,9 +142,9 @@ func TestWorkspaceSyncRecoversFromAStaleShallowRecord(t *testing.T) {
 	if exec.Command("git", "lfs", "version").Run() != nil {
 		t.Skip("git-lfs not installed")
 	}
-	gameURL, _, gameNew := origin(t, "Game")
+	gameDir, _, gameNew := origin(t, "Game")
 	w := Workspace{Root: t.TempDir()}
-	j := &Job{Request: Request{Game: "Game", Repo: gameURL, SHA: gameNew}}
+	j := &Job{Request: Request{Game: "Game", Repo: fileURL(gameDir), SHA: gameNew}}
 	var log bytes.Buffer
 	if err := w.Sync(context.Background(), j, &log); err != nil {
 		t.Fatalf("%v\n%s", err, log.String())
@@ -181,15 +191,14 @@ func TestForgetSubmoduleHistoryClearsAStaleShallowSubmodule(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
 	t.Setenv("GIT_CONFIG_VALUE_0", "always")
-	subURL, _, _ := origin(t, "Tools")
-	gameURL, _, _ := origin(t, "Game")
-	gameDir := gameURL[len("file://"):]
-	gitT(t, gameDir, "submodule", "add", "-q", subURL, "tools")
+	toolsDir, _, _ := origin(t, "Tools")
+	gameDir, _, _ := origin(t, "Game")
+	gitT(t, gameDir, "submodule", "add", "-q", fileURL(toolsDir), "tools")
 	gitT(t, gameDir, "commit", "-qm", "add tools")
 	sha := gitT(t, gameDir, "rev-parse", "HEAD")
 
 	w := Workspace{Root: t.TempDir()}
-	j := &Job{Request: Request{Game: "Game", Repo: gameURL, SHA: sha}}
+	j := &Job{Request: Request{Game: "Game", Repo: fileURL(gameDir), SHA: sha}}
 	var log bytes.Buffer
 	if err := w.Sync(context.Background(), j, &log); err != nil {
 		t.Fatalf("%v\n%s", err, log.String())
@@ -245,7 +254,7 @@ func TestWorkspaceSyncPrunesLFSObjectsTheCommitDoesNotUse(t *testing.T) {
 	v2 := gitT(t, dir, "rev-parse", "HEAD")
 
 	w := Workspace{Root: t.TempDir(), LFSPrune: true}
-	j := &Job{Request: Request{Game: "LfsGame", Repo: "file://" + dir, SHA: v1}}
+	j := &Job{Request: Request{Game: "LfsGame", Repo: fileURL(dir), SHA: v1}}
 	var log bytes.Buffer
 	if err := w.Sync(context.Background(), j, &log); err != nil {
 		if strings.Contains(strings.ToLower(log.String()), "not supported") {
@@ -275,9 +284,9 @@ func TestWorkspaceSyncClearsLocksLeftByAnInterruptedGit(t *testing.T) {
 	if exec.Command("git", "lfs", "version").Run() != nil {
 		t.Skip("git-lfs not installed")
 	}
-	gameURL, gameOld, gameNew := origin(t, "Game")
+	gameDir, gameOld, gameNew := origin(t, "Game")
 	w := Workspace{Root: t.TempDir()}
-	j := &Job{Request: Request{Game: "Game", Repo: gameURL, SHA: gameNew}}
+	j := &Job{Request: Request{Game: "Game", Repo: fileURL(gameDir), SHA: gameNew}}
 	var log bytes.Buffer
 	if err := w.Sync(context.Background(), j, &log); err != nil {
 		t.Fatalf("%v\n%s", err, log.String())
