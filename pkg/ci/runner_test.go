@@ -412,3 +412,21 @@ func TestRunnerTakesTheLockBeforeClaiming(t *testing.T) {
 		t.Fatalf("got %s %q", got.State, got.Message)
 	}
 }
+
+func TestDrainingStartsNoJobAndKeepsTheQueue(t *testing.T) {
+	s := newTestService(t, "#!/bin/bash\necho built\n")
+	ctx := context.Background()
+	j, _ := s.Dispatch(ctx, req("MyGame", KindCompile, 'a'))
+	s.SetDraining(true)
+	if s.runNext(ctx) {
+		t.Fatal("a draining service must not start a job")
+	}
+	got, _ := s.Queue.Get(j.ID)
+	if got.State != StateQueued || got.Message != DrainHold {
+		t.Fatalf("got %s %q", got.State, got.Message)
+	}
+	s.SetDraining(false)
+	if !s.runNext(ctx) {
+		t.Fatal("the job should run once draining stops")
+	}
+}

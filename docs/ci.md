@@ -136,6 +136,29 @@ if it crashes).
   runs as soon as there is room. One big release never stalls the line.
 - **A daemon restart mid-build** marks that job `interrupted` and queues a retry.
 
+## Upgrading a box
+
+`ue5 upgrade` restarts the daemon, which aborts a running job (it comes back
+as `interrupted` plus a retry). On a build box use:
+
+```sh
+ue5 upgrade --when-idle
+```
+
+It installs the new binary at once and asks the daemon to restart when nothing
+is running. Until then the daemon starts no new job (queued jobs show
+"waiting for the build service to restart on a new version"); when the running
+job ends it shuts down and restarts on the new binary in its own session. On
+macOS and Linux it replaces itself in place, so the process id, the
+LaunchAgent or systemd unit that owns it, and its Keychain access stay the
+same. On Windows it starts the new daemon as a detached child, which keeps the
+scheduled task's logon session. Queued jobs carry over through the saved
+queue. A daemon older than this feature refuses the request; the binary is
+still installed, and you restart it by hand once idle.
+
+Without `--when-idle`, `ue5 upgrade` refuses while a CI job or an editor build
+is running, unless `--force` is given.
+
 ## Sharing the workspace with other tools
 
 While a box moves over, CI agent jobs may still build the old way in the same

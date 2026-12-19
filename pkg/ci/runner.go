@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,7 +40,22 @@ type Service struct {
 	running   *Job
 	cancelRun context.CancelFunc
 	reclaimed time.Time
+	draining  atomic.Bool
 }
+
+// DrainHold is the reason queued jobs show while the service drains for a
+// daemon restart.
+const DrainHold = "waiting for the build service to restart on a new version"
+
+// SetDraining stops (or resumes) starting new jobs. The running job finishes;
+// queued jobs keep their places for the next daemon, which loads the queue.
+func (s *Service) SetDraining(on bool) {
+	s.draining.Store(on)
+	s.Queue.poke()
+}
+
+// Draining reports whether SetDraining(true) is in effect.
+func (s *Service) Draining() bool { return s.draining.Load() }
 
 // NewService wires a service from config and the secret store under home.
 func NewService(home string, cfg Config) (*Service, error) {
@@ -155,6 +171,10 @@ func (s *Service) Run(ctx context.Context) {
 // lock in between.
 func (s *Service) runNext(ctx context.Context) bool {
 	if _, ok := s.Queue.Peek(); !ok {
+		return false
+	}
+	if s.draining.Load() {
+		s.Queue.Next(DrainHold)
 		return false
 	}
 	if hold := s.workspaceHold(); hold != "" {
