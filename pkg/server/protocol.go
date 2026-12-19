@@ -18,6 +18,9 @@ const (
 	ReqRegisterAgent   RequestType = "register_agent"
 	ReqUnregisterAgent RequestType = "unregister_agent"
 	ReqListAgents      RequestType = "list_agents"
+	// ReqRestartWhenIdle asks the daemon to stop starting work and, once
+	// nothing is running, restart itself on the binary at RestartWhenIdle.BinPath.
+	ReqRestartWhenIdle RequestType = "restart_when_idle"
 )
 
 // Request is the envelope for all client-to-server messages.
@@ -32,6 +35,12 @@ type Request struct {
 	Rebuild         *RebuildRequest         `json:"rebuild,omitempty"`
 	RegisterAgent   *RegisterAgentRequest   `json:"register_agent,omitempty"`
 	UnregisterAgent *UnregisterAgentRequest `json:"unregister_agent,omitempty"`
+	RestartWhenIdle *RestartWhenIdleRequest `json:"restart_when_idle,omitempty"`
+}
+
+// RestartWhenIdleRequest names the binary the daemon restarts on.
+type RestartWhenIdleRequest struct {
+	BinPath string `json:"bin_path"`
 }
 
 // StartEditorRequest contains the parameters for starting an editor instance.
@@ -261,6 +270,11 @@ type PongResponse struct {
 	Version   string `json:"version"`
 	Uptime    string `json:"uptime"`
 	Instances int    `json:"instances"`
+	// Busy says what the daemon is running (a CI job, an editor build), or is
+	// empty when a restart would interrupt nothing.
+	Busy string `json:"busy,omitempty"`
+	// RestartPending is the binary a requested idle restart will run, if any.
+	RestartPending string `json:"restart_pending,omitempty"`
 }
 
 // LogLineEvent represents a single log line for streaming responses.

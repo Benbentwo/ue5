@@ -35,6 +35,8 @@ type Daemon struct {
 	mcpServer       *mcpServerWrapper
 	dashboard       *dashboardServer
 	ci              *ci.Handler // build service; nil if it failed to load
+	restartMu       sync.Mutex
+	restartPath     string // set by a restart-when-idle request
 	version         string
 	startedAt       time.Time
 	ctx             context.Context
@@ -268,6 +270,8 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 		d.handleUnregisterAgent(conn, req)
 	case ReqListAgents:
 		d.handleListAgents(conn, req)
+	case ReqRestartWhenIdle:
+		d.handleRestartWhenIdle(conn, req)
 	default:
 		d.sendError(conn, req.ID, fmt.Sprintf("unknown request type: %s", req.Type))
 	}
@@ -279,9 +283,11 @@ func (d *Daemon) handlePing(conn net.Conn, req Request) {
 		ID:      req.ID,
 		Success: true,
 		Pong: &PongResponse{
-			Version:   d.version,
-			Uptime:    uptime.String(),
-			Instances: d.manager.Count(),
+			Version:        d.version,
+			Uptime:         uptime.String(),
+			Instances:      d.manager.Count(),
+			Busy:           d.busy(),
+			RestartPending: d.RestartPath(),
 		},
 	})
 }
@@ -629,4 +635,77 @@ func (d *Daemon) startCI() {
 		defer d.wg.Done()
 		svc.Run(d.ctx)
 	}()
+}
+
+// busy describes work a daemon restart would interrupt, or "" when idle.
+func (d *Daemon) busy() string {
+	if d.ci != nil && d.ci.Service != nil {
+		if j := d.ci.Service.Running(); j != nil {
+			return fmt.Sprintf("CI job %s (%s %s %s)", j.ID, j.Game, j.Kind, j.Platform)
+		}
+	}
+	if d.builder != nil && d.builder.IsBuilding() {
+		return "an editor build"
+	}
+	return ""
+}
+
+// RestartPath is the binary to restart on after Run returns, or "" when the
+// daemon was simply stopped.
+func (d *Daemon) RestartPath() string {
+	d.restartMu.Lock()
+	defer d.restartMu.Unlock()
+	return d.restartPath
+}
+
+// restartPollInterval is how often a draining daemon checks for idle.
+var restartPollInterval = 5 * time.Second
+
+// handleRestartWhenIdle drains the daemon: the build service starts no new
+// job, and once nothing is running the daemon shuts down so the caller of Run
+// can start the new binary (see Relaunch). Queued CI jobs are on disk and the
+// new daemon picks them up; the running job is never interrupted.
+func (d *Daemon) handleRestartWhenIdle(conn net.Conn, req Request) {
+	if req.RestartWhenIdle == nil || req.RestartWhenIdle.BinPath == "" {
+		d.sendError(conn, req.ID, "restart_when_idle.bin_path is required")
+		return
+	}
+	if fi, err := os.Stat(req.RestartWhenIdle.BinPath); err != nil || fi.IsDir() {
+		d.sendError(conn, req.ID, fmt.Sprintf("no binary at %s", req.RestartWhenIdle.BinPath))
+		return
+	}
+	d.restartMu.Lock()
+	first := d.restartPath == ""
+	d.restartPath = req.RestartWhenIdle.BinPath
+	d.restartMu.Unlock()
+	if d.ci != nil && d.ci.Service != nil {
+		d.ci.Service.SetDraining(true)
+	}
+	busy := d.busy()
+	log.Info("Restart requested once idle", "binary", req.RestartWhenIdle.BinPath, "busy", busy)
+	d.sendResponse(conn, Response{ID: req.ID, Success: true, Pong: &PongResponse{
+		Version: d.version, Busy: busy, RestartPending: req.RestartWhenIdle.BinPath,
+	}})
+	if first {
+		d.wg.Add(1)
+		go d.restartWhenIdle()
+	}
+}
+
+func (d *Daemon) restartWhenIdle() {
+	defer d.wg.Done()
+	t := time.NewTicker(restartPollInterval)
+	defer t.Stop()
+	for {
+		if d.busy() == "" {
+			log.Info("Idle; restarting on the new binary", "binary", d.RestartPath())
+			d.cancel()
+			return
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

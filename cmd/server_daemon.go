@@ -22,6 +22,12 @@ var serverDaemonCmd = &cobra.Command{
 			}
 			log.Fatal("Daemon failed", "error", err)
 		}
+		if bin := d.RestartPath(); bin != "" {
+			if err := server.Relaunch(bin); err != nil {
+				log.Error("Could not restart the daemon on the new binary", "binary", bin, "error", err)
+				os.Exit(3) // non-zero: a supervisor (LaunchAgent KeepAlive) brings it back
+			}
+		}
 	},
 }
 

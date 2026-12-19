@@ -15,6 +15,7 @@ import (
 var (
 	forceUpgrade bool
 	checkOnly    bool
+	whenIdle     bool
 )
 
 var upgradeCmd = &cobra.Command{
@@ -29,8 +30,13 @@ This command will:
 4. Restart the server daemon on the new binary if one was running
    (managed editor instances are stopped with it)
 
-If a build is in progress, the upgrade refuses to run unless --force is
-given, since restarting the daemon aborts the build.
+If a build is in progress (an editor build or a CI job), the upgrade refuses
+to run unless --force is given, since restarting the daemon aborts the build.
+
+Use --when-idle to install now and let the daemon restart itself once nothing
+is running: it starts no new CI job in the meantime, finishes the one it is
+on, then restarts on the new binary in its own session (so a LaunchAgent or
+scheduled task keeps owning it). Queued CI jobs carry over to the new daemon.
 
 Use --check to only check for updates without installing.
 Use --force to skip the confirmation prompt.`,
@@ -41,6 +47,7 @@ func init() {
 	rootCmd.AddCommand(upgradeCmd)
 	upgradeCmd.Flags().BoolVarP(&forceUpgrade, "force", "f", false, "Skip confirmation prompt")
 	upgradeCmd.Flags().BoolVarP(&checkOnly, "check", "c", false, "Only check for updates, don't install")
+	upgradeCmd.Flags().BoolVar(&whenIdle, "when-idle", false, "Install now; the daemon restarts itself on the new version once nothing is running")
 }
 
 func runUpgrade(cmd *cobra.Command, args []string) {
@@ -94,15 +101,12 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 		}
 	}
 
-	// Restarting the daemon aborts any in-flight build; refuse unless forced.
-	if daemonWasRunning && !forceUpgrade {
-		if resp, err := client.Send(server.Request{ID: "upgrade-build-check", Type: server.ReqGetBuildInfo}); err == nil &&
-			resp.Success && resp.BuildInfo != nil && resp.BuildInfo.CurrentBuild != nil &&
-			resp.BuildInfo.CurrentBuild.Status == server.BuildStatusBuilding {
-			log.Error("A build is in progress; upgrading now would restart the daemon and abort it",
-				"build_id", resp.BuildInfo.CurrentBuild.ID,
-				"labels", resp.BuildInfo.CurrentBuild.Labels)
-			fmt.Println("Wait for the build to finish, or re-run with --force to upgrade anyway.")
+	// Restarting the daemon aborts any in-flight build; refuse unless forced
+	// or deferred until idle.
+	if daemonWasRunning && !forceUpgrade && !whenIdle {
+		if busy := daemonBusy(client); busy != "" {
+			log.Error("The daemon is busy; upgrading now would restart it and abort the work", "busy", busy)
+			fmt.Println("Re-run with --when-idle to restart once it finishes, or --force to upgrade anyway.")
 			os.Exit(1)
 		}
 	}
@@ -122,6 +126,11 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 	// picks up the new one, and before this restart existed an upgrade left
 	// the daemon dead with nothing to revive it (2026-07-09 v0.3.25 outage).
 	// Restart it deliberately: stop old, start new from the installed path.
+	if daemonWasRunning && whenIdle {
+		requestIdleRestart(client, installedPath)
+		return
+	}
+
 	if daemonWasRunning {
 		fmt.Println("Restarting daemon on the new binary (managed editors will be stopped)...")
 		if err := server.StopDaemonAndWait(server.StopEditorTimeout); err != nil {
@@ -140,4 +149,45 @@ func runUpgrade(cmd *cobra.Command, args []string) {
 			log.Info("Daemon restarted")
 		}
 	}
+}
+
+// daemonBusy reports what the daemon is running: a CI job or an editor build.
+// A daemon too old to say is asked about editor builds only.
+func daemonBusy(client *server.Client) string {
+	if pong, err := client.Ping(); err == nil && pong.Busy != "" {
+		return pong.Busy
+	}
+	if resp, err := client.Send(server.Request{ID: "upgrade-build-check", Type: server.ReqGetBuildInfo}); err == nil &&
+		resp.Success && resp.BuildInfo != nil && resp.BuildInfo.CurrentBuild != nil &&
+		resp.BuildInfo.CurrentBuild.Status == server.BuildStatusBuilding {
+		return "editor build " + resp.BuildInfo.CurrentBuild.ID
+	}
+	return ""
+}
+
+// requestIdleRestart asks the running daemon to restart on bin once idle.
+func requestIdleRestart(client *server.Client, bin string) {
+	resp, err := client.Send(server.Request{
+		ID:              "upgrade-when-idle",
+		Type:            server.ReqRestartWhenIdle,
+		RestartWhenIdle: &server.RestartWhenIdleRequest{BinPath: bin},
+	})
+	if err != nil || !resp.Success {
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		} else {
+			msg = resp.Error
+		}
+		log.Error("The running daemon could not schedule an idle restart", "error", msg)
+		fmt.Println("It is probably older than this feature. The new binary is installed; once the")
+		fmt.Println("daemon is idle, run 'ue5 server stop' and restart it the way it is normally started.")
+		os.Exit(1)
+	}
+	if resp.Pong != nil && resp.Pong.Busy != "" {
+		fmt.Printf("The daemon will restart on %s once it finishes %s.\n", bin, resp.Pong.Busy)
+		fmt.Println("It starts no new CI job until then; queued jobs carry over.")
+		return
+	}
+	fmt.Printf("The daemon is idle and is restarting on %s now.\n", bin)
 }
