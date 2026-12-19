@@ -160,6 +160,35 @@ func (q *Queue) Next(hold string) (*Job, bool) {
 	return clone(best), true
 }
 
+// Claim marks one queued job running, picked by id rather than by place in
+// line (the runner skips jobs that do not fit the disk). ok is false when the
+// job is no longer queued.
+func (q *Queue) Claim(id string) (*Job, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	j := q.findLocked(id)
+	if j == nil || j.State != StateQueued {
+		return nil, false
+	}
+	t := q.now()
+	j.State = StateRunning
+	j.StartedAt = &t
+	j.Message = ""
+	_ = q.saveLocked()
+	return clone(j), true
+}
+
+// Hold records why a queued job is not starting yet. It saves only when the
+// reason changes, since the runner re-checks every minute.
+func (q *Queue) Hold(id, why string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if j := q.findLocked(id); j != nil && j.State == StateQueued && j.Message != why {
+		j.Message = why
+		_ = q.saveLocked()
+	}
+}
+
 // Update applies fn to the stored job and persists it.
 func (q *Queue) Update(id string, fn func(*Job)) (*Job, error) {
 	q.mu.Lock()

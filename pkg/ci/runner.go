@@ -125,28 +125,17 @@ func (s *Service) Cancel(ctx context.Context, id string) (*Job, error) {
 
 // Run drains the queue until ctx ends. It wakes on every dispatch and at
 // least once a minute, which is also how a disk hold gets re-checked.
+//
+// A job that does not fit on the disk is skipped, not waited on: the runner
+// takes the first job in line that fits, so one large release short of space
+// never stalls the compiles and smaller releases behind it. The skipped job
+// keeps its place and its "waiting for disk" message, and runs as soon as
+// there is room for it.
 func (s *Service) Run(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	for {
-		for {
-			hold := ""
-			if next, ok := s.Queue.Peek(); ok {
-				hold = s.workspaceHold()
-				if hold == "" {
-					var never string
-					hold, never = s.diskHold(next)
-					if never != "" {
-						s.finish(ctx, next, StateFailed, nil, never, nil)
-						continue
-					}
-				}
-			}
-			j, ok := s.Queue.Next(hold)
-			if !ok {
-				break
-			}
-			s.run(ctx, j)
+		for s.runNext(ctx) {
 			if ctx.Err() != nil {
 				return
 			}
@@ -158,6 +147,55 @@ func (s *Service) Run(ctx context.Context) {
 		case <-tick.C:
 		}
 	}
+}
+
+// runNext runs one job if any can start now, and reports whether it did.
+// The workspace lock is taken BEFORE the job is claimed, so a job is never
+// shown as running and then put back in line because another writer got the
+// lock in between.
+func (s *Service) runNext(ctx context.Context) bool {
+	if _, ok := s.Queue.Peek(); !ok {
+		return false
+	}
+	if hold := s.workspaceHold(); hold != "" {
+		s.Queue.Next(hold) // records the reason on the head of the line
+		return false
+	}
+	j := s.firstThatFits(ctx)
+	if j == nil {
+		return false
+	}
+	release, err := AcquireLock(s.Config.WorkRoot, "ue5 ci job "+j.ID+" ("+j.Game+" "+string(j.Kind)+")")
+	if err != nil {
+		s.Queue.Hold(j.ID, "waiting for the workspace: "+err.Error())
+		return false
+	}
+	claimed, ok := s.Queue.Claim(j.ID)
+	if !ok { // canceled or superseded while we checked: look again
+		release()
+		return true
+	}
+	s.runLocked(ctx, claimed, release)
+	return true
+}
+
+// firstThatFits walks the line in run order and returns the first job with
+// room on its disk. Jobs that are short of space get their reason recorded
+// and are passed over; a job that could never fit the volume fails.
+func (s *Service) firstThatFits(ctx context.Context) *Job {
+	for _, j := range s.Queue.Queued() {
+		hold, never := s.diskHold(j)
+		if never != "" {
+			s.finish(ctx, j, StateFailed, nil, never, nil)
+			continue
+		}
+		if hold != "" {
+			s.Queue.Hold(j.ID, hold)
+			continue
+		}
+		return j
+	}
+	return nil
 }
 
 // workspaceHold keeps the queue waiting while another tool holds the
@@ -219,7 +257,22 @@ func (s *Service) diskRoot(j *Job) string {
 	return s.Config.WorkRoot
 }
 
+// run takes the workspace lock and runs a job already claimed with Next.
 func (s *Service) run(parent context.Context, j *Job) {
+	release, err := AcquireLock(s.Config.WorkRoot, "ue5 ci job "+j.ID+" ("+j.Game+" "+string(j.Kind)+")")
+	if err != nil {
+		// Someone took the workspace between the claim and now: wait again.
+		_, _ = s.Queue.Update(j.ID, func(x *Job) {
+			x.State, x.StartedAt, x.Message = StateQueued, nil, "waiting for the workspace: "+err.Error()
+		})
+		return
+	}
+	s.runLocked(parent, j, release)
+}
+
+// runLocked runs a claimed job while holding the workspace lock, and releases
+// the lock when the job ends.
+func (s *Service) runLocked(parent context.Context, j *Job, release func()) {
 	jobDir := filepath.Join(Dir(s.Home), "jobs", j.ID)
 	_ = os.MkdirAll(jobDir, 0o755)
 	logPath := filepath.Join(jobDir, "log.txt")
@@ -237,16 +290,8 @@ func (s *Service) run(parent context.Context, j *Job) {
 		s.mu.Unlock()
 	}()
 
-	s.refreshPAT(true)
-	release, err := AcquireLock(s.Config.WorkRoot, "ue5 ci job "+j.ID+" ("+j.Game+" "+string(j.Kind)+")")
-	if err != nil {
-		// Someone took the workspace between the hold check and now: wait again.
-		_, _ = s.Queue.Update(j.ID, func(x *Job) {
-			x.State, x.StartedAt, x.Message = StateQueued, nil, "waiting for the workspace: "+err.Error()
-		})
-		return
-	}
 	defer release()
+	s.refreshPAT(true)
 
 	s.Reporter.Report(parent, j)
 	logFile, err := os.Create(logPath)

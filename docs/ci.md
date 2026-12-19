@@ -45,7 +45,7 @@ developer laptop running the daemon for editor management never takes builds.
 | `plugins_dir` | `Shared/Plugins` | Where pinned plugin repos go, relative to `work_root`. Matches a `.uproject` with `"AdditionalPluginDirectories": ["../Shared/Plugins"]`. |
 | `artifact_root` | `<work_root>/_artifacts` | Each job's package goes to `<artifact_root>/<Game>/<job id>/`. |
 | `keep_artifacts` | `3` | Packaged builds kept per game. |
-| `disk_floor_gb` | `50` | Below this the queue **holds** (it does not fail every job). |
+| `disk_floor_gb` | `50` | Below this no job starts (it does not fail every job). |
 | `lfs_prune` | `true` | After every successful sync, `git lfs prune` drops local LFS objects the checked-out commit does not use, so a checkout does not keep every version of every large file. Set `false` to keep them. |
 | `need_gb` | none | Free GB a job needs before it starts, by `"<Game>/<kind>"` or `"<Game>"`, e.g. `{"MyGame/release": 150}`. A dispatch's own `--need-gb` wins; the largest of the floor and these applies. |
 | `reclaim_command` | none | Run once an hour while below the floor, e.g. `["/bin/bash", "/Users/me/reclaim.sh"]`. |
@@ -131,7 +131,9 @@ if it crashes).
   dispatch marks the older one `superseded`. A running build always finishes.
 - **Compile before package before steam**, oldest first within a kind, so a push
   never waits behind a nightly cook.
-- **Disk floor holds the queue**, with the reason shown on the waiting job.
+- **A job short of disk is skipped, not waited on.** The next job in line that
+  fits runs instead; the skipped job keeps its place, shows why it waits, and
+  runs as soon as there is room. One big release never stalls the line.
 - **A daemon restart mid-build** marks that job `interrupted` and queues a retry.
 
 ## Sharing the workspace with other tools
@@ -141,6 +143,8 @@ While a box moves over, CI agent jobs may still build the old way in the same
 `<work_root>/.workspace-lock/` for each job and **waits** (the job shows
 "waiting for the workspace: in use by …") while anything else holds it. A
 holder is a process id; a lock whose process has exited is stale and taken over.
+The service takes the lock before it marks a job running, so a job never shows as
+started and then goes back in line because another writer got there first.
 
 A git that is killed mid-checkout (a cancelled build, a stopped daemon) leaves
 lock files such as `.git/index.lock` in the checkout. Every sync removes any git
@@ -178,7 +182,10 @@ lands on the disk between the cook and the cleanup. It queues with `package`.
 Before a job starts, the service compares free space on `work_root` with what
 the job needs: the largest of `disk_floor_gb`, the dispatch's `--need-gb` and a
 configured `need_gb`. Short of that, the job **waits** (running `reclaim_command`
-at most once an hour) and the dashboard says how much it has and needs. A job
+at most once an hour) and the dashboard says how much it has and needs, while
+the jobs behind it that do fit run in its place. A large job can therefore wait
+as long as smaller ones keep using the space; free room for it, or lower its
+`need_gb`, if it waits too long. A job
 that needs more than the whole volume **fails at once** without running, since
 no amount of waiting could fit it. Size `need_gb` as the sync delta plus the
 cook plus the package plus a margin.

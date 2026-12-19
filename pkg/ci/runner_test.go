@@ -352,3 +352,63 @@ func TestDiskHoldMeasuresTheGamesOwnVolume(t *testing.T) {
 		t.Fatalf("measured %q, want the work root %q", asked, s.Config.WorkRoot)
 	}
 }
+
+func TestRunnerSkipsAJobThatDoesNotFitTheDisk(t *testing.T) {
+	s := newTestService(t, "#!/bin/bash\necho built\n")
+	s.freeFn = func(string) (int, error) { return 100, nil }
+	ctx := context.Background()
+	big := req("BigGame", KindRelease, 'a')
+	big.NeedGB = 150
+	bigJob, err := s.Dispatch(ctx, big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	small := req("SmallGame", KindRelease, 'b')
+	small.NeedGB = 60
+	smallJob, _ := s.Dispatch(ctx, small)
+
+	if !s.runNext(ctx) {
+		t.Fatal("the job that fits should have run")
+	}
+	if got, _ := s.Queue.Get(smallJob.ID); got.State != StateSucceeded {
+		t.Fatalf("small release %s %q, want it run ahead of the big one", got.State, got.Message)
+	}
+	got, _ := s.Queue.Get(bigJob.ID)
+	if got.State != StateQueued || !strings.Contains(got.Message, "needs 150 GB") {
+		t.Fatalf("big release %s %q, want queued with its disk reason", got.State, got.Message)
+	}
+	if s.runNext(ctx) {
+		t.Fatal("nothing fits: the runner should idle")
+	}
+	s.freeFn = func(string) (int, error) { return 200, nil }
+	if !s.runNext(ctx) {
+		t.Fatal("the big release should run once there is room")
+	}
+	if got, _ := s.Queue.Get(bigJob.ID); got.State != StateSucceeded {
+		t.Fatalf("big release %s %q", got.State, got.Message)
+	}
+}
+
+func TestRunnerTakesTheLockBeforeClaiming(t *testing.T) {
+	s := newTestService(t, "#!/bin/bash\necho built\n")
+	ctx := context.Background()
+	j, _ := s.Dispatch(ctx, req("MyGame", KindCompile, 'a'))
+	release, err := AcquireLock(s.Config.WorkRoot, "someone else")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.runNext(ctx) {
+		t.Fatal("a held workspace must not start a job")
+	}
+	got, _ := s.Queue.Get(j.ID)
+	if got.State != StateQueued || got.StartedAt != nil || !strings.Contains(got.Message, "someone else") {
+		t.Fatalf("got %s started=%v %q", got.State, got.StartedAt, got.Message)
+	}
+	release()
+	if !s.runNext(ctx) {
+		t.Fatal("the job should run once the lock is free")
+	}
+	if got, _ := s.Queue.Get(j.ID); got.State != StateSucceeded {
+		t.Fatalf("got %s %q", got.State, got.Message)
+	}
+}
