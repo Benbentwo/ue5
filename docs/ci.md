@@ -259,6 +259,7 @@ ue5 ci retry <job-id>
 |---|---|---|
 | GET | `/api/ci/status` | open |
 | GET | `/api/ci/jobs?limit=&game=` | open |
+| GET | `/api/ci/overview?limit=&game=` | open (status and jobs in one call; what the dashboard polls) |
 | GET | `/api/ci/jobs/{id}` | open |
 | GET | `/api/ci/jobs/{id}/log?offset=N` or `?tail=N` | open (`X-Log-Size` header carries the length) |
 | POST | `/api/ci/jobs` | token |

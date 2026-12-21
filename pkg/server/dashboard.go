@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"net"
 	"net/http"
 	"sync"
@@ -108,6 +107,9 @@ func (ds *dashboardServer) routes() *http.ServeMux {
 	corsOnly := cors(func(w http.ResponseWriter, r *http.Request) {})
 	mux.HandleFunc("OPTIONS /api/", corsOnly)
 
+	// JSON and build logs are gzipped; the SSE streams pass through as is.
+	api := func(next http.HandlerFunc) http.HandlerFunc { return cors(withGzip(next)) }
+
 	mux.HandleFunc("GET /api/status", cors(ds.handleStatus))
 	mux.HandleFunc("GET /api/build", cors(ds.handleBuild))
 	mux.HandleFunc("GET /api/instances", cors(ds.handleInstances))
@@ -118,25 +120,12 @@ func (ds *dashboardServer) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/events", cors(ds.handleSSE))
 	mux.HandleFunc("GET /api/build/logs/stream", cors(ds.handleBuildLogStream))
 	if ds.ci != nil {
-		ds.ci.Register(mux, cors)
+		ds.ci.Register(mux, api)
 	}
 
 	// Serve embedded static files (production) or nothing (dev — use Vite)
 	if hasDashboardStatic() {
-		staticFS := dashboardStaticFS()
-		fileServer := http.FileServer(http.FS(staticFS))
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			path := r.URL.Path
-			if path == "/" {
-				path = "index.html"
-			} else {
-				path = path[1:] // strip leading /
-			}
-			if _, err := fs.Stat(staticFS, path); err != nil {
-				r.URL.Path = "/"
-			}
-			fileServer.ServeHTTP(w, r)
-		})
+		mux.HandleFunc("/", staticHandler(dashboardStaticFS()))
 	}
 
 	return mux
