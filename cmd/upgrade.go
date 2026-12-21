@@ -173,7 +173,7 @@ func requestIdleRestart(client *server.Client, bin string) {
 		RestartWhenIdle: &server.RestartWhenIdleRequest{BinPath: bin},
 	})
 	if err != nil || !resp.Success {
-		msg := ""
+		var msg string
 		if err != nil {
 			msg = err.Error()
 		} else {

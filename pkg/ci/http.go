@@ -26,6 +26,7 @@ type Handler struct {
 func (h *Handler) Register(mux *http.ServeMux, wrap func(http.HandlerFunc) http.HandlerFunc) {
 	mux.HandleFunc("GET /api/ci/status", wrap(h.status))
 	mux.HandleFunc("GET /api/ci/jobs", wrap(h.list))
+	mux.HandleFunc("GET /api/ci/overview", wrap(h.overview))
 	mux.HandleFunc("GET /api/ci/jobs/{id}", wrap(h.get))
 	mux.HandleFunc("GET /api/ci/jobs/{id}/log", wrap(h.log))
 	mux.HandleFunc("GET /api/ci/jobs/{id}/artifacts", wrap(h.auth(h.artifactList)))
@@ -54,6 +55,7 @@ type StatusView struct {
 	Running     *Job     `json:"running,omitempty"`
 	Queued      int      `json:"queued"`
 	FreeGB      int      `json:"free_gb"`
+	TotalGB     int      `json:"total_gb,omitempty"`
 	DiskFloorGB int      `json:"disk_floor_gb"`
 	WorkRoot    string   `json:"work_root"`
 	Peers       []string `json:"peers"`
@@ -66,18 +68,33 @@ type StatusView struct {
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.statusView())
+}
+
+func (h *Handler) statusView() StatusView {
 	s := h.Service
-	free, _ := FreeGB(existingParent(s.Config.WorkRoot))
+	root := existingParent(s.Config.WorkRoot)
+	free, _ := FreeGB(root)
+	total, _ := TotalGB(root)
 	peers := s.Config.Peers
 	if peers == nil {
 		peers = []string{}
 	}
-	writeJSON(w, http.StatusOK, StatusView{
+	return StatusView{
 		Box: s.Config.Box, Enabled: s.Config.Enabled, PublicURL: s.Config.PublicURL,
-		Running: s.Running(), Queued: len(s.Queue.Queued()), FreeGB: free,
+		Running: s.Running(), Queued: len(s.Queue.Queued()), FreeGB: free, TotalGB: total,
 		DiskFloorGB: s.Config.DiskFloorGB, WorkRoot: s.Config.WorkRoot, Peers: peers,
 		LanCancel: s.Config.LanCancel,
 		Reporting: s.Reporter.HasPAT(), ReportError: s.Reporter.LastError(), Now: time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+// overview is GET /api/ci/overview: status and the newest jobs in one round
+// trip, so the dashboard needs one request per box instead of two.
+func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": h.statusView(),
+		"jobs":   h.jobViews(r),
 	})
 }
 
@@ -90,31 +107,50 @@ type JobView struct {
 }
 
 func (h *Handler) view(j *Job) JobView {
-	v := JobView{Job: j, DurationSec: int(j.Duration(time.Now()).Seconds()), URL: h.Service.Config.PublicURL + "/#/ci/" + j.ID}
+	v := h.baseView(j)
 	if j.State == StateQueued {
 		v.Position = h.Service.Queue.Position(j.ID)
 	}
 	return v
 }
 
+func (h *Handler) baseView(j *Job) JobView {
+	return JobView{Job: j, DurationSec: int(j.Duration(time.Now()).Seconds()), URL: h.Service.Config.PublicURL + "/#/ci/" + j.ID}
+}
+
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"box": h.Service.Config.Box, "jobs": h.jobViews(r)})
+}
+
+// jobViews is the newest jobs, newest first, honouring ?limit= and ?game=.
+func (h *Handler) jobViews(r *http.Request) []JobView {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	game := r.URL.Query().Get("game")
-	jobs := h.Service.Queue.List(0)
+	fetch := 0 // a game filter has to look through the whole history
+	if game == "" {
+		fetch = limit
+	}
+	jobs := h.Service.Queue.List(fetch)
+	positions := map[string]int{}
+	for i, j := range h.Service.Queue.Queued() {
+		positions[j.ID] = i + 1
+	}
 	out := make([]JobView, 0, limit)
 	for _, j := range jobs {
 		if game != "" && j.Game != game {
 			continue
 		}
-		out = append(out, h.view(j))
+		v := h.baseView(j)
+		v.Position = positions[j.ID]
+		out = append(out, v)
 		if len(out) == limit {
 			break
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"box": h.Service.Config.Box, "jobs": out})
+	return out
 }
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
